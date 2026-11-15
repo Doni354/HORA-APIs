@@ -189,8 +189,95 @@ function calculateLateness(shift, checkInTime, zone = "Asia/Jakarta") {
   }
 }
 
+// =============================================================
+// calculateEarlyArrival
+// Hitung apakah check-in lebih awal dari jam shift mulai.
+// Kedatangan lebih awal BUKAN lembur.
+// =============================================================
+/**
+ * @param {object} shift       - { startTime: "07:00" }
+ * @param {Date}   checkInTime - Waktu check-in
+ * @param {string} zone        - Timezone, default "Asia/Jakarta"
+ * @returns {{ isEarly: boolean, earlyMinutes: number }}
+ */
+function calculateEarlyArrival(shift, checkInTime, zone = "Asia/Jakarta") {
+  try {
+    const startTime = shift.startTime || "00:00";
+    const [startHour, startMin] = startTime.split(":").map(Number);
+    const shiftStartTotal = startHour * 60 + startMin;
+
+    const checkInHour = parseInt(
+      checkInTime.toLocaleString("en-US", { timeZone: zone, hour: "numeric", hour12: false })
+    );
+    const checkInMin = parseInt(
+      checkInTime.toLocaleString("en-US", { timeZone: zone, minute: "numeric" })
+    );
+
+    const checkInTotal = checkInHour * 60 + checkInMin;
+
+    if (checkInTotal < shiftStartTotal) {
+      return { isEarly: true, earlyMinutes: shiftStartTotal - checkInTotal };
+    }
+
+    return { isEarly: false, earlyMinutes: 0 };
+  } catch (err) {
+    console.error("[ShiftSchedule] calculateEarlyArrival error:", err);
+    return { isEarly: false, earlyMinutes: 0 };
+  }
+}
+
+// =============================================================
+// resolveShiftBoundaries
+// Menghitung tanggal/waktu mulai dan selesai shift resmi dalam UTC Date
+// Mendukung shift normal (08:00 - 17:00) dan shift lintas malam / overnight (22:00 - 06:00).
+// =============================================================
+/**
+ * @param {object} shift       - { startTime: "08:00", endTime: "17:00" }
+ * @param {Date}   targetDate  - Tanggal check-in
+ * @param {string} zone        - Timezone, default "Asia/Jakarta"
+ * @returns {{ startDateUtc: Date, endDateUtc: Date, isOvernight: boolean }}
+ */
+function resolveShiftBoundaries(shift, targetDate, zone = "Asia/Jakarta") {
+  try {
+    const localDateStr = targetDate.toLocaleDateString("en-CA", { timeZone: zone });
+    const startTime = shift.startTime || "00:00";
+    const endTime = shift.endTime || "23:59";
+    const [startH, startM] = startTime.split(":").map(Number);
+    const [endH, endM] = endTime.split(":").map(Number);
+    const isOvernight = (endH * 60 + endM) <= (startH * 60 + startM);
+
+    function zonedTimeToUtc(dateStr, timeStr, timeZone) {
+      const [y, m, d] = dateStr.split("-").map(Number);
+      const [h, min] = timeStr.split(":").map(Number);
+      const utcGuess = new Date(Date.UTC(y, m - 1, d, h, min, 0));
+      const invdate = new Date(utcGuess.toLocaleString("en-US", { timeZone: "UTC" }));
+      const target = new Date(utcGuess.toLocaleString("en-US", { timeZone }));
+      const diff = invdate.getTime() - target.getTime();
+      return new Date(utcGuess.getTime() + diff);
+    }
+
+    const startDateUtc = zonedTimeToUtc(localDateStr, startTime, zone);
+    let endDateUtc;
+    if (isOvernight) {
+      const [y, m, d] = localDateStr.split("-").map(Number);
+      const nextDay = new Date(Date.UTC(y, m - 1, d + 1));
+      const nextDayStr = nextDay.toISOString().slice(0, 10);
+      endDateUtc = zonedTimeToUtc(nextDayStr, endTime, zone);
+    } else {
+      endDateUtc = zonedTimeToUtc(localDateStr, endTime, zone);
+    }
+
+    return { startDateUtc, endDateUtc, isOvernight };
+  } catch (err) {
+    console.error("[ShiftSchedule] resolveShiftBoundaries error:", err);
+    return { startDateUtc: targetDate, endDateUtc: targetDate, isOvernight: false };
+  }
+}
+
 module.exports = {
   resolveUserShift,
   calculateLateness,
+  calculateEarlyArrival,
+  resolveShiftBoundaries,
   ShiftScheduleError,
 };

@@ -201,6 +201,141 @@ const cleanupOrphanUploads = onSchedule(
   }
 );
 
-module.exports = { scheduledAccountCleanup, cleanupOrphanUploads };
+/**
+ * SCHEDULED ATTENDANCE & OVERTIME AUTO CHECKOUT
+ * Jalan otomatis setiap jam ("0 * * * *")
+ * Menutup absensi reguler yang terbengkalai (6 jam pasca shift berakhir)
+ * dan menutup sesi lembur yang terbengkalai (6 jam pasca mulai lembur).
+ *
+ * Menggunakan TARGETED QUERY (autoCheckoutCutoff <= now)
+ * Tidak looping per-company atau per-user!
+ * Konsumsi read Firestore sangat rendah ($0 cost / free tier).
+ */
+const scheduledAttendanceAutoCheckout = onSchedule(
+  {
+    schedule: "0 * * * *", // Setiap jam
+    region: "asia-southeast2",
+    timeZone: "UTC",
+    memory: "256MiB",
+    timeoutSeconds: 120,
+  },
+  async (event) => {
+    console.log("[AutoCheckout] Starting attendance & overtime auto checkout job...");
+
+    try {
+      const now = admin.firestore.Timestamp.now();
+
+      // =========================================================
+      // FASE A: Auto-close Absensi Reguler (6 Jam Pasca Shift)
+      // =========================================================
+      const expiredAbsensiSnap = await db
+        .collectionGroup("absensi")
+        .where("status", "==", "checked-in")
+        .where("autoCheckoutCutoff", "<=", now)
+        .limit(50)
+        .get();
+
+      if (!expiredAbsensiSnap.empty) {
+        console.log(`[AutoCheckout] Found ${expiredAbsensiSnap.size} expired regular attendance(s) to close.`);
+
+        for (const doc of expiredAbsensiSnap.docs) {
+          const docRef = doc.ref;
+          try {
+            await db.runTransaction(async (transaction) => {
+              const snap = await transaction.get(docRef);
+              if (!snap.exists) return;
+              const data = snap.data();
+              if (data.status !== "checked-in") return; // double check race condition
+
+              const checkInDate = data.waktuCheckIn ? data.waktuCheckIn.toDate() : now.toDate();
+              const cutoffDate = data.autoCheckoutCutoff ? data.autoCheckoutCutoff.toDate() : now.toDate();
+              const durationMs = Math.max(0, cutoffDate - checkInDate);
+              const durationHours = (durationMs / (1000 * 60 * 60)).toFixed(2);
+
+              transaction.update(docRef, {
+                status: "ForgotCheckout",
+                checkoutMethod: "Automatic",
+                waktuCheckOut: data.autoCheckoutCutoff || now,
+                systemClosedAt: now,
+                durasi: durationHours,
+                updatedAt: now,
+              });
+            });
+            console.log(`[AutoCheckout] ✅ Closed regular attendance: ${doc.id}`);
+          } catch (err) {
+            console.error(`[AutoCheckout] ❌ Error closing attendance ${doc.id}:`, err.message);
+          }
+        }
+      } else {
+        console.log("[AutoCheckout] No expired regular attendances found.");
+      }
+
+      // =========================================================
+      // FASE B: Auto-close Sesi Overtime (6 Jam Pasca Mulai Lembur)
+      // =========================================================
+      const expiredOvertimesSnap = await db
+        .collectionGroup("overtimes")
+        .where("status", "==", "InProgress")
+        .where("autoCheckoutCutoff", "<=", now)
+        .limit(50)
+        .get();
+
+      if (!expiredOvertimesSnap.empty) {
+        console.log(`[AutoCheckout] Found ${expiredOvertimesSnap.size} expired overtime(s) to close.`);
+
+        for (const doc of expiredOvertimesSnap.docs) {
+          const docRef = doc.ref;
+          try {
+            await db.runTransaction(async (transaction) => {
+              const snap = await transaction.get(docRef);
+              if (!snap.exists) return;
+              const data = snap.data();
+              if (data.status !== "InProgress") return;
+
+              const startMs = data.startAt ? data.startAt.toMillis() : now.toMillis();
+              const nowMs = now.toMillis();
+              const actualDurationMinutes = Math.max(0, Math.round((nowMs - startMs) / 60000));
+              const recognizedDurationMinutes = Math.min(actualDurationMinutes, 180);
+
+              transaction.update(docRef, {
+                status: "ForgotCheckout",
+                endMethod: "Automatic",
+                endAt: data.autoCheckoutCutoff || now,
+                systemClosedAt: now,
+                actualDurationMinutes,
+                recognizedDurationMinutes,
+                updatedAt: now,
+              });
+
+              if (data.attendanceId && data.companyId) {
+                const attRef = db
+                  .collection("companies")
+                  .doc(data.companyId)
+                  .collection("absensi")
+                  .doc(data.attendanceId);
+                transaction.update(attRef, {
+                  overtimeStatus: "ForgotCheckout",
+                  overtimeRecognizedMinutes: recognizedDurationMinutes,
+                  updatedAt: now,
+                });
+              }
+            });
+            console.log(`[AutoCheckout] ✅ Closed overtime: ${doc.id}`);
+          } catch (err) {
+            console.error(`[AutoCheckout] ❌ Error closing overtime ${doc.id}:`, err.message);
+          }
+        }
+      } else {
+        console.log("[AutoCheckout] No expired overtimes found.");
+      }
+
+      console.log("[AutoCheckout] Job completed.");
+    } catch (error) {
+      console.error("[AutoCheckout] Critical error in auto checkout job:", error);
+    }
+  }
+);
+
+module.exports = { scheduledAccountCleanup, cleanupOrphanUploads, scheduledAttendanceAutoCheckout };
 
 

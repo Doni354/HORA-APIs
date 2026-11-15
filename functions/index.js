@@ -18,7 +18,7 @@ const tugasRoutes = require("./routes/tugas");
 const reimburseRoutes = require("./routes/reimburse");
 const subscriptionRoutes = require("./routes/subscription");
 const FCM = require("./FCM/fcm");
-const { scheduledAccountCleanup, cleanupOrphanUploads } = require("./scheduler/scheduler");
+const { scheduledAccountCleanup, cleanupOrphanUploads, scheduledAttendanceAutoCheckout } = require("./scheduler/scheduler");
 
 const { notifRTDN } = require("./scheduler/rtdn");
 // ---------------------------------------------------------
@@ -36,6 +36,11 @@ exports.scheduledAccountCleanup = scheduledAccountCleanup;
 // SCHEDULER: Cleanup orphan R2 uploads (hourly)
 // ---------------------------------------------------------
 exports.cleanupOrphanUploads = cleanupOrphanUploads;
+
+// ---------------------------------------------------------
+// SCHEDULER: Attendance & Overtime Auto-Checkout (hourly)
+// ---------------------------------------------------------
+exports.scheduledAttendanceAutoCheckout = scheduledAttendanceAutoCheckout;
 
 
 // ---------------------------------------------------------
