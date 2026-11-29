@@ -1,5 +1,27 @@
 const express = require("express");
 const request = require("supertest");
+
+// Mock verifyToken: terima hanya "Bearer valid_mock_token", tolak token lain dengan 403, tanpa header -> 401
+jest.mock("../middleware/token", () => ({
+  verifyToken: (req, res, next) => {
+    const auth = req.headers.authorization || "";
+    if (!auth.startsWith("Bearer ")) {
+      return res.status(401).json({ message: "Unauthorized" });
+    }
+    if (auth !== "Bearer valid_mock_token") {
+      return res.status(403).json({ message: "Token Invalid atau Kadaluarsa" });
+    }
+    req.user = {
+      email: "budi@vorce.id",
+      uid: "uid_budi",
+      role: "staff",
+      idCompany: "comp123",
+      nama: "Budi",
+    };
+    return next();
+  },
+}));
+
 const {
   calculateEarlyArrival,
   calculateLateness,
@@ -150,6 +172,14 @@ describe("Absensi Router — Input & Auth Validation", () => {
       .put("/api/absensi/overtime/checkout")
       .send({ overtimeId: "ot123" });
     expect(res.status).toBe(401);
+  });
+
+  test("POST /api/absensi/transition-overtime harus tolak token palsu dengan 403", async () => {
+    const res = await request(app)
+      .post("/api/absensi/transition-overtime")
+      .set("Authorization", "Bearer fake_invalid_token")
+      .send({ attendanceId: "att123" });
+    expect(res.status).toBe(403);
   });
 
   test("PUT /api/absensi/overtime/checkout harus tolak jika parameter tidak lengkap", async () => {

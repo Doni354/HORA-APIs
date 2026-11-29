@@ -15,6 +15,7 @@ const kontakRoutes = require("./routes/kontak");
 const arsipRoutes = require("./routes/arsip");
 const inboxRoutes = require("./routes/inbox");
 const tugasRoutes = require("./routes/tugas");
+const projectRoutes = require("./routes/project");
 const reimburseRoutes = require("./routes/reimburse");
 const subscriptionRoutes = require("./routes/subscription");
 const FCM = require("./FCM/fcm");
@@ -80,6 +81,7 @@ app.use("/api/kontak", kontakRoutes);
 app.use("/api/arsip", arsipRoutes);
 app.use("/api/inbox", inboxRoutes);
 app.use("/api/tugas", tugasRoutes);
+app.use("/api/projects", projectRoutes);
 app.use("/api/reimburse", reimburseRoutes);
 app.use("/api/subscription", subscriptionRoutes);
 // ---------------------------------------------------------

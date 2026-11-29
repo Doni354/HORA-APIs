@@ -6,6 +6,29 @@ const { verifyToken } = require("../middleware/token");
 const { Timestamp, FieldValue } = require("firebase-admin/firestore");
 // Sesuaikan path ini dengan struktur folder kamu
 const { logCompanyActivity } = require("../helper/logCompanyActivity");
+const {
+  resolveCompanyContext,
+  normalizeEmail,
+  HttpError,
+} = require("../helper/authHelper");
+const taskV3Service = require("../helper/taskV3Service");
+
+const handleV3Error = (res, err, fallbackMsg) => {
+  if (err instanceof HttpError || err.status) {
+    return res.status(err.status || 400).json({
+      success: false,
+      code: err.code || "REQUEST_ERROR",
+      message: err.message,
+    });
+  }
+  console.error(`[Task V3 Error] ${fallbackMsg}:`, err);
+  return res.status(500).json({
+    success: false,
+    code: "INTERNAL_ERROR",
+    message: fallbackMsg,
+    error: err.message,
+  });
+};
 
 // ---------------------------------------------------------
 // HELPER INTERNAL: Prepare Attachment Object
@@ -55,6 +78,7 @@ const prepareAttachment = async (idCompany, text, fileId, user) => {
 router.get("/list", verifyToken, async (req, res) => {
   try {
     const { idCompany, role, email } = req.user;
+    const normalizedEmail = normalizeEmail(email);
 
     let query = db
       .collection("companies")
@@ -70,41 +94,79 @@ router.get("/list", verifyToken, async (req, res) => {
 
     const now = new Date();
 
-    const tasks = snapshot.docs.map((doc) => {
+    // Phase 0 Hardening: Non-admin hanya melihat tugas yang assigned ke dirinya (atau yang dibuatnya sbg PIC)
+    const filteredDocs = snapshot.docs.filter((doc) => {
+      if (role === "admin") return true;
+      const d = doc.data();
+      const assignedArr = Array.isArray(d.assignedTo)
+        ? d.assignedTo.map(normalizeEmail)
+        : d.assignedTo
+        ? [normalizeEmail(d.assignedTo)]
+        : [];
+      return (
+        assignedArr.includes(normalizedEmail) ||
+        normalizeEmail(d.picEmail || "") === normalizedEmail ||
+        normalizeEmail(d.createdBy || "") === normalizedEmail
+      );
+    });
+
+    const tasks = filteredDocs.map((doc) => {
       const data = doc.data();
 
-      // LOGIKA OVERDUE (Sama seperti sebelumnya)
+      // LOGIKA OVERDUE (Untuk V3 gunakan isLateSubmission berbasis waktu submission; untuk legacy tetap kompatibel)
       let isOverdue = false;
       let daysOverdue = 0;
-      let compareTime = now;
 
-      if (data.deadline) {
-        const deadlineDate = data.deadline.toDate();
-
-        if (data.status === "Selesai") {
-          compareTime = data.finishedAt
-            ? data.finishedAt.toDate()
-            : data.updatedAt
-            ? data.updatedAt.toDate()
-            : now;
+      if (data.schemaVersion === 3) {
+        const deadlineTs = data.currentDeadline || data.deadline;
+        if (data.status === "approved" || data.status === "submitted") {
+          isOverdue = Boolean(data.isLateSubmission);
+        } else if (deadlineTs && data.status !== "cancelled") {
+          const deadlineDate = deadlineTs.toDate();
+          if (now > deadlineDate) {
+            isOverdue = true;
+            daysOverdue = Math.ceil((now - deadlineDate) / (1000 * 60 * 60 * 24));
+          }
         }
+      } else {
+        let compareTime = now;
+        if (data.deadline) {
+          const deadlineDate = data.deadline.toDate();
 
-        if (compareTime > deadlineDate) {
-          isOverdue = true;
-          const diffTime = Math.abs(compareTime - deadlineDate);
-          daysOverdue = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+          if (data.status === "Selesai") {
+            compareTime = data.finishedAt
+              ? data.finishedAt.toDate()
+              : data.updatedAt
+              ? data.updatedAt.toDate()
+              : now;
+          }
+
+          if (compareTime > deadlineDate) {
+            isOverdue = true;
+            const diffTime = Math.abs(compareTime - deadlineDate);
+            daysOverdue = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+          }
         }
       }
+
+      const deadlineTs = data.currentDeadline || data.deadline;
 
       return {
         id: doc.id,
         ...data,
         isOverdue: isOverdue,
-        overdueInfo: isOverdue ? `Terlambat ${daysOverdue} hari` : null,
+        overdueInfo: isOverdue
+          ? daysOverdue > 0
+            ? `Terlambat ${daysOverdue} hari`
+            : "Terlambat pengumpulan"
+          : null,
         createdAt: data.createdAt?.toDate().toISOString(),
         updatedAt: data.updatedAt?.toDate().toISOString(),
-        finishedAt: data.finishedAt?.toDate().toISOString() || null,
-        deadline: data.deadline?.toDate().toISOString() || null,
+        finishedAt:
+          data.approvedAt?.toDate().toISOString() ||
+          data.finishedAt?.toDate().toISOString() ||
+          null,
+        deadline: deadlineTs?.toDate().toISOString() || null,
       };
     });
 
@@ -264,6 +326,31 @@ router.post("/add-attachment", verifyToken, async (req, res) => {
       return res.status(404).json({ message: "Tugas tidak ditemukan." });
     }
 
+    const taskData = taskDoc.data();
+
+    // Proteksi Task V3: wajib pakai endpoint /v3/:taskId/submit
+    if (taskData.schemaVersion === 3) {
+      return res.status(400).json({
+        code: "USE_V3_ENDPOINT",
+        message: "Task V3 menggunakan endpoint POST /api/tugas/v3/:taskId/submit untuk mengirim bukti pekerjaan.",
+      });
+    }
+
+    // Phase 0 Hardening: hanya Admin atau assignee terdaftar yg boleh add attachment
+    if (req.user.role !== "admin") {
+      const assignedArr = Array.isArray(taskData.assignedTo)
+        ? taskData.assignedTo.map(normalizeEmail)
+        : taskData.assignedTo
+        ? [normalizeEmail(taskData.assignedTo)]
+        : [];
+      if (!assignedArr.includes(normalizeEmail(email))) {
+        return res.status(403).json({
+          code: "NOT_ASSIGNEE",
+          message: "Akses ditolak. Anda tidak ditugaskan pada tugas ini.",
+        });
+      }
+    }
+
     const newAttachment = await prepareAttachment(
       idCompany,
       text,
@@ -338,6 +425,15 @@ router.post("/update-status", verifyToken, async (req, res) => {
     }
 
     const taskData = taskDoc.data();
+
+    // Proteksi Task V3: wajib gunakan endpoint lifecycle V3
+    if (taskData.schemaVersion === 3) {
+      return res.status(400).json({
+        code: "USE_V3_ENDPOINT",
+        message: "Task V3 tidak menggunakan /update-status legacy. Gunakan endpoint /api/tugas/v3/:taskId/(submit|request-revision|approve|cancel).",
+      });
+    }
+
     const currentStatus = taskData.status;
 
     // VALIDASI AKSES: Cek apakah user yang request ada di list assignedTo
@@ -471,6 +567,14 @@ router.delete("/delete/:taskId", verifyToken, async (req, res) => {
 
     const taskData = taskDoc.data();
 
+    // Proteksi Task V3: tidak boleh hard delete agar histori & plafon Project tetap konsisten
+    if (taskData.schemaVersion === 3) {
+      return res.status(400).json({
+        code: "USE_V3_CANCEL",
+        message: "Task V3 tidak dapat dihapus permanen. Gunakan POST /api/tugas/v3/:taskId/cancel oleh PIC Project.",
+      });
+    }
+
     // 4. Eksekusi Hapus
     await taskRef.delete();
 
@@ -494,6 +598,153 @@ router.delete("/delete/:taskId", verifyToken, async (req, res) => {
       message: "Terjadi kesalahan pada server saat menghapus tugas.",
       error: error.message,
     });
+  }
+});
+
+// =========================================================
+// VORCE V3 — PROJECT-BASED TASK MANAGEMENT ENDPOINTS
+// Seluruh operasi baca dilakukan FE via Direct Firestore Read.
+// Seluruh mutasi di bawah divalidasi berbasis PIC Project / Assignee.
+// =========================================================
+
+// POST /api/tugas/v3 - Create Task V3 (PIC Project ONLY)
+router.post("/v3", verifyToken, async (req, res) => {
+  try {
+    const companyId = resolveCompanyContext(req);
+    const result = await taskV3Service.createTaskV3({
+      req,
+      companyId,
+      payload: req.body,
+    });
+    return res.status(201).json({
+      success: true,
+      message: "Task V3 berhasil dibuat.",
+      data: result.task,
+      projectBalance: result.projectBalance,
+    });
+  } catch (err) {
+    return handleV3Error(res, err, "Gagal membuat Task V3.");
+  }
+});
+
+// PATCH /api/tugas/v3/:taskId - Update Task V3 / Assignees / Point / Budget (PIC Project ONLY)
+router.patch("/v3/:taskId", verifyToken, async (req, res) => {
+  try {
+    const companyId = resolveCompanyContext(req);
+    const result = await taskV3Service.updateTaskV3({
+      req,
+      companyId,
+      taskId: req.params.taskId,
+      payload: req.body,
+    });
+    return res.status(200).json({
+      success: true,
+      message: "Task V3 berhasil diperbarui.",
+      data: result.task,
+      projectBalance: result.projectBalance,
+    });
+  } catch (err) {
+    return handleV3Error(res, err, "Gagal memperbarui Task V3.");
+  }
+});
+
+// POST /api/tugas/v3/:taskId/submit - Submit / Resubmit Evidence (Assignee ONLY, 1 org wakil grup)
+router.post("/v3/:taskId/submit", verifyToken, async (req, res) => {
+  try {
+    const companyId = resolveCompanyContext(req);
+    const result = await taskV3Service.submitTaskV3({
+      req,
+      companyId,
+      taskId: req.params.taskId,
+      payload: req.body,
+    });
+    return res.status(201).json({
+      success: true,
+      message: "Hasil tugas berhasil dikirim untuk direview PIC.",
+      data: result,
+    });
+  } catch (err) {
+    return handleV3Error(res, err, "Gagal mengirim hasil tugas.");
+  }
+});
+
+// POST /api/tugas/v3/:taskId/request-revision - Request Revision (PIC Project ONLY, wajib notes)
+router.post("/v3/:taskId/request-revision", verifyToken, async (req, res) => {
+  try {
+    const companyId = resolveCompanyContext(req);
+    const result = await taskV3Service.requestRevisionV3({
+      req,
+      companyId,
+      taskId: req.params.taskId,
+      payload: req.body,
+    });
+    return res.status(200).json({
+      success: true,
+      message: "Permintaan revisi berhasil dikirim ke pekerja.",
+      data: result,
+    });
+  } catch (err) {
+    return handleV3Error(res, err, "Gagal meminta revisi tugas.");
+  }
+});
+
+// POST /api/tugas/v3/:taskId/extend-deadline - Extend Deadline (PIC Project ONLY, Admin non-PIC ditolak)
+router.post("/v3/:taskId/extend-deadline", verifyToken, async (req, res) => {
+  try {
+    const companyId = resolveCompanyContext(req);
+    const result = await taskV3Service.extendDeadlineV3({
+      req,
+      companyId,
+      taskId: req.params.taskId,
+      payload: req.body,
+    });
+    return res.status(200).json({
+      success: true,
+      message: "Deadline tugas berhasil diperpanjang.",
+      data: result,
+    });
+  } catch (err) {
+    return handleV3Error(res, err, "Gagal memperpanjang deadline tugas.");
+  }
+});
+
+// POST /api/tugas/v3/:taskId/approve - Approve & Individual Point Adjustment (PIC Project ONLY)
+router.post("/v3/:taskId/approve", verifyToken, async (req, res) => {
+  try {
+    const companyId = resolveCompanyContext(req);
+    const result = await taskV3Service.approveTaskV3({
+      req,
+      companyId,
+      taskId: req.params.taskId,
+      payload: req.body,
+    });
+    return res.status(200).json({
+      success: true,
+      message: "Tugas berhasil disetujui dan Point telah dicatat ke Performance.",
+      data: result,
+    });
+  } catch (err) {
+    return handleV3Error(res, err, "Gagal menyetujui tugas.");
+  }
+});
+
+// POST /api/tugas/v3/:taskId/cancel - Cancel Task & Release Plafon (PIC Project ONLY)
+router.post("/v3/:taskId/cancel", verifyToken, async (req, res) => {
+  try {
+    const companyId = resolveCompanyContext(req);
+    const result = await taskV3Service.cancelTaskV3({
+      req,
+      companyId,
+      taskId: req.params.taskId,
+      payload: req.body,
+    });
+    return res.status(200).json({
+      success: true,
+      message: "Tugas berhasil dibatalkan dan alokasi plafon dikembalikan ke Project.",
+      data: result,
+    });
+  } catch (err) {
+    return handleV3Error(res, err, "Gagal membatalkan tugas.");
   }
 });
 

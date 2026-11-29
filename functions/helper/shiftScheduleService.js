@@ -167,10 +167,10 @@ function calculateLateness(shift, checkInTime, zone = "Asia/Jakarta") {
     const deadlineHour = Math.floor(deadlineMinutes / 60);
     const deadlineMin = deadlineMinutes % 60;
 
-    // Ambil jam & menit check-in di timezone yang diminta
+    // Ambil jam & menit check-in di timezone yang diminta (hourCycle h23 agar 00:xx = 0, bukan 24)
     const checkInHour = parseInt(
-      checkInTime.toLocaleString("en-US", { timeZone: zone, hour: "numeric", hour12: false })
-    );
+      checkInTime.toLocaleString("en-US", { timeZone: zone, hour: "numeric", hourCycle: "h23" })
+    ) % 24;
     const checkInMin = parseInt(
       checkInTime.toLocaleString("en-US", { timeZone: zone, minute: "numeric" })
     );
@@ -178,8 +178,13 @@ function calculateLateness(shift, checkInTime, zone = "Asia/Jakarta") {
     const checkInTotal = checkInHour * 60 + checkInMin;
     const deadlineTotal = deadlineHour * 60 + deadlineMin;
 
-    if (checkInTotal > deadlineTotal) {
-      return { isLate: true, lateMinutes: checkInTotal - deadlineTotal };
+    // Handle overnight wrap-around (misal shift mulai 23:50, check-in 00:05)
+    let diff = checkInTotal - deadlineTotal;
+    if (diff < -720) diff += 1440;
+    else if (diff > 720) diff -= 1440;
+
+    if (diff > 0) {
+      return { isLate: true, lateMinutes: diff };
     }
 
     return { isLate: false, lateMinutes: 0 };
@@ -207,16 +212,21 @@ function calculateEarlyArrival(shift, checkInTime, zone = "Asia/Jakarta") {
     const shiftStartTotal = startHour * 60 + startMin;
 
     const checkInHour = parseInt(
-      checkInTime.toLocaleString("en-US", { timeZone: zone, hour: "numeric", hour12: false })
-    );
+      checkInTime.toLocaleString("en-US", { timeZone: zone, hour: "numeric", hourCycle: "h23" })
+    ) % 24;
     const checkInMin = parseInt(
       checkInTime.toLocaleString("en-US", { timeZone: zone, minute: "numeric" })
     );
 
     const checkInTotal = checkInHour * 60 + checkInMin;
 
-    if (checkInTotal < shiftStartTotal) {
-      return { isEarly: true, earlyMinutes: shiftStartTotal - checkInTotal };
+    // Handle overnight wrap-around
+    let diff = shiftStartTotal - checkInTotal;
+    if (diff < -720) diff += 1440;
+    else if (diff > 720) diff -= 1440;
+
+    if (diff > 0) {
+      return { isEarly: true, earlyMinutes: diff };
     }
 
     return { isEarly: false, earlyMinutes: 0 };
@@ -224,6 +234,30 @@ function calculateEarlyArrival(shift, checkInTime, zone = "Asia/Jakarta") {
     console.error("[ShiftSchedule] calculateEarlyArrival error:", err);
     return { isEarly: false, earlyMinutes: 0 };
   }
+}
+
+/**
+ * Convert local date string "YYYY-MM-DD" + time string "HH:MM" in `timeZone` into exact UTC Date
+ */
+function zonedTimeToUtc(dateStr, timeStr, timeZone = "Asia/Jakarta") {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const [h, min] = timeStr.split(":").map(Number);
+  const utcGuess = new Date(Date.UTC(y, m - 1, d, h, min, 0));
+  const invdate = new Date(utcGuess.toLocaleString("en-US", { timeZone: "UTC" }));
+  const target = new Date(utcGuess.toLocaleString("en-US", { timeZone }));
+  const diff = invdate.getTime() - target.getTime();
+  return new Date(utcGuess.getTime() + diff);
+}
+
+/**
+ * Get timezone-safe UTC start/end Date boundaries for a calendar day in `zone`.
+ * Prevents double check-in bug when Cloud Functions runs in UTC.
+ */
+function getLocalDayBoundaries(targetDate = new Date(), zone = "Asia/Jakarta") {
+  const localDateStr = targetDate.toLocaleDateString("en-CA", { timeZone: zone });
+  const dayStartUtc = zonedTimeToUtc(localDateStr, "00:00", zone);
+  const dayEndUtc = new Date(dayStartUtc.getTime() + 24 * 60 * 60 * 1000);
+  return { localDateStr, dayStartUtc, dayEndUtc };
 }
 
 // =============================================================
@@ -245,16 +279,6 @@ function resolveShiftBoundaries(shift, targetDate, zone = "Asia/Jakarta") {
     const [startH, startM] = startTime.split(":").map(Number);
     const [endH, endM] = endTime.split(":").map(Number);
     const isOvernight = (endH * 60 + endM) <= (startH * 60 + startM);
-
-    function zonedTimeToUtc(dateStr, timeStr, timeZone) {
-      const [y, m, d] = dateStr.split("-").map(Number);
-      const [h, min] = timeStr.split(":").map(Number);
-      const utcGuess = new Date(Date.UTC(y, m - 1, d, h, min, 0));
-      const invdate = new Date(utcGuess.toLocaleString("en-US", { timeZone: "UTC" }));
-      const target = new Date(utcGuess.toLocaleString("en-US", { timeZone }));
-      const diff = invdate.getTime() - target.getTime();
-      return new Date(utcGuess.getTime() + diff);
-    }
 
     const startDateUtc = zonedTimeToUtc(localDateStr, startTime, zone);
     let endDateUtc;
@@ -279,5 +303,7 @@ module.exports = {
   calculateLateness,
   calculateEarlyArrival,
   resolveShiftBoundaries,
+  getLocalDayBoundaries,
+  zonedTimeToUtc,
   ShiftScheduleError,
 };

@@ -1,0 +1,197 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================
+    // HELPER FUNCTIONS
+    // =========================================================
+    function isAuthenticated() {
+      return request.auth != null && request.auth.token.email != null;
+    }
+
+    function getUserEmail() {
+      return request.auth.token.email;
+    }
+
+    function getUserDoc() {
+      return get(/databases/$(database)/documents/users/$(getUserEmail()));
+    }
+
+    function isCompanyMember(companyId) {
+      return isAuthenticated() && (
+        exists(/databases/$(database)/documents/companies/$(companyId)/employees/$(getUserEmail())) ||
+        (getUserDoc().data.idCompany == companyId)
+      );
+    }
+
+    function isCompanyAdmin(companyId) {
+      return isAuthenticated() && (
+        (
+          exists(/databases/$(database)/documents/companies/$(companyId)/employees/$(getUserEmail())) &&
+          get(/databases/$(database)/documents/companies/$(companyId)/employees/$(getUserEmail())).data.role == "admin" &&
+          get(/databases/$(database)/documents/companies/$(companyId)/employees/$(getUserEmail())).data.status == "active"
+        ) ||
+        (
+          getUserDoc().data.idCompany == companyId &&
+          getUserDoc().data.role == "admin"
+        )
+      );
+    }
+
+    function isProjectPic(companyId, projectId) {
+      return isCompanyMember(companyId) &&
+        exists(/databases/$(database)/documents/companies/$(companyId)/projects/$(projectId)) &&
+        (getUserEmail() in get(/databases/$(database)/documents/companies/$(companyId)/projects/$(projectId)).data.picEmails);
+    }
+
+    // =========================================================
+    // USER PROFILE & IN-APP NOTIFICATIONS
+    // =========================================================
+    match /users/{email} {
+      allow read: if isAuthenticated() && getUserEmail() == email;
+      allow write: if false;
+
+      match /notifications/{notifId} {
+        allow read: if isAuthenticated() && getUserEmail() == email;
+        // User boleh menandai notifikasi miliknya sebagai sudah dibaca (isRead)
+        allow update: if isAuthenticated() &&
+          getUserEmail() == email &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead', 'readAt']);
+        allow create, delete: if false;
+      }
+    }
+
+    // =========================================================
+    // COMPANY SCOPED COLLECTIONS
+    // =========================================================
+    match /companies/{companyId} {
+      allow read: if isCompanyMember(companyId);
+      allow write: if false;
+
+      // Shifts & Schedules: CRUD murni dari FE oleh Admin perusahaan
+      match /shifts/{shiftId} {
+        allow read: if isCompanyMember(companyId);
+        allow write: if isCompanyAdmin(companyId);
+      }
+
+      match /schedules/{scheduleId} {
+        allow read: if isCompanyMember(companyId);
+        allow write: if isCompanyAdmin(companyId);
+      }
+
+      // Employees: Admin baca semua, Staff baca milik sendiri
+      match /employees/{employeeEmail} {
+        allow read: if isCompanyAdmin(companyId) ||
+          (isCompanyMember(companyId) && getUserEmail() == employeeEmail);
+        allow write: if false;
+      }
+
+      // Attendance (Absensi): Direct Read — Admin baca semua, Staff baca milik sendiri
+      match /absensi/{attendanceId} {
+        allow read: if isCompanyAdmin(companyId) ||
+          (isCompanyMember(companyId) && (
+            resource.data.employeeEmail == getUserEmail() ||
+            resource.data.idKaryawan == getUserEmail() ||
+            resource.data.idKaryawan == request.auth.uid
+          ));
+        allow write: if false;
+      }
+
+      // Overtime (Lembur): Direct Read — Admin baca semua, Staff baca milik sendiri
+      match /overtimes/{overtimeId} {
+        allow read: if isCompanyAdmin(companyId) ||
+          (isCompanyMember(companyId) && (
+            resource.data.employeeEmail == getUserEmail() ||
+            resource.data.idKaryawan == getUserEmail() ||
+            resource.data.idKaryawan == request.auth.uid
+          ));
+        allow write: if false;
+      }
+
+      // Leaves (Izin / Cuti): Direct Read — Admin baca semua, Staff baca milik sendiri
+      match /leaves/{leaveId} {
+        allow read: if isCompanyAdmin(companyId) ||
+          (isCompanyMember(companyId) && resource.data.userId == getUserEmail());
+        allow write: if false;
+      }
+
+      // Reimbursements: Direct Read — Admin baca semua, Staff baca milik sendiri
+      match /reimbursements/{reimburseId} {
+        allow read: if isCompanyAdmin(companyId) ||
+          (isCompanyMember(companyId) && resource.data.userId == getUserEmail());
+        allow write: if false;
+      }
+
+      // =========================================================
+      // VORCE V3: PROJECT, TASK, POINT LEDGER, PERFORMANCE
+      // =========================================================
+
+      // Projects: Direct Read oleh seluruh anggota perusahaan; Write HANYA via Backend API
+      match /projects/{projectId} {
+        allow read: if isCompanyMember(companyId);
+        allow write: if false;
+      }
+
+      // Tasks (V3 & Legacy): Direct Read oleh anggota perusahaan; Write HANYA via Backend API
+      match /tasks/{taskId} {
+        allow read: if isCompanyMember(companyId);
+        allow write: if false;
+
+        match /submissions/{submissionId} {
+          allow read: if isCompanyMember(companyId);
+          allow write: if false;
+        }
+
+        match /events/{eventId} {
+          allow read: if isCompanyMember(companyId);
+          allow write: if false;
+        }
+      }
+
+      // Point Ledger: Immutable, Write HANYA via Backend API
+      match /point_ledger/{entryId} {
+        allow read: if isCompanyAdmin(companyId) ||
+          (isCompanyMember(companyId) && (
+            resource.data.employeeEmail == getUserEmail() ||
+            isProjectPic(companyId, resource.data.projectId)
+          ));
+        allow write: if false;
+      }
+
+      // Performance Monthly Summary: Admin baca semua, Staff baca miliknya sendiri
+      match /performance_monthly/{summaryId} {
+        allow read: if isCompanyAdmin(companyId) ||
+          (isCompanyMember(companyId) && resource.data.employeeEmail == getUserEmail());
+        allow write: if false;
+      }
+
+      // Project Performance Summary: Admin, PIC Project terkait, atau karyawan pemilik
+      match /project_performance/{summaryId} {
+        allow read: if isCompanyAdmin(companyId) ||
+          (isCompanyMember(companyId) && (
+            resource.data.employeeEmail == getUserEmail() ||
+            isProjectPic(companyId, resource.data.projectId)
+          ));
+        allow write: if false;
+      }
+
+      // Logs & Files
+      match /logs/{logId} {
+        allow read: if isCompanyAdmin(companyId);
+        allow write: if false;
+      }
+
+      match /files/{fileId} {
+        allow read: if isCompanyMember(companyId);
+        allow write: if false;
+      }
+
+      // Team Chat Messages (existing FE feature)
+      match /messages/{messageId} {
+        allow read, create: if isCompanyMember(companyId);
+        allow update, delete: if isCompanyAdmin(companyId);
+      }
+    }
+  }
+}
+

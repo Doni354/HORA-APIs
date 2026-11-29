@@ -48,10 +48,14 @@ router.get("/list", verifyToken, async (req, res) => {
     let query = db
       .collection("companies")
       .doc(idCompany)
-      .collection("reimbursements")
-      .orderBy("createdAt", "desc");
+      .collection("reimbursements");
 
-    const snapshot = await query.get();
+    // Phase 0 Hardening: Filter by Role (Staff hanya melihat reimburse miliknya sendiri)
+    if (role !== "admin") {
+      query = query.where("userId", "==", email);
+    }
+
+    const snapshot = await query.orderBy("createdAt", "desc").get();
 
     if (snapshot.empty) {
       return res

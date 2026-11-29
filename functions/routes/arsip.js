@@ -5,8 +5,53 @@ const { db } = require("../config/firebase");
 const router = express.Router();
 const { ExcelFormatter, ExcelTemplate, COLORS } = require("../helper/excel");
 const EmailTemplates = require("../helper/emailHelper");
+const { verifyToken } = require("../middleware/token");
+const { signExportToken, verifyExportToken } = require("../helper/authHelper");
 // Ganti sesuai domain API kamu yang sebenarnya agar link di email bisa diklik
 const BASE_URL = "https://api-y4ntpb3uvq-et.a.run.app/api/arsip";
+
+// Middleware: Verifikasi akses download Excel (Signed 24h token dari email ATAU Bearer Admin token)
+const verifyExportAccess = (expectedType) => async (req, res, next) => {
+  try {
+    const { idperusahaan, token } = req.query;
+    if (token) {
+      const decoded = verifyExportToken(token);
+      if (decoded.idperusahaan !== idperusahaan) {
+        return res.status(403).send("Token download tidak cocok dengan perusahaan.");
+      }
+      if (expectedType && decoded.type && decoded.type !== expectedType) {
+        return res.status(403).send("Token download tidak valid untuk tipe laporan ini.");
+      }
+      return next();
+    }
+
+    const authHeader = req.headers.authorization || "";
+    if (authHeader.startsWith("Bearer ")) {
+      return verifyToken(req, res, () => {
+        if (req.user.role !== "admin" || req.user.idCompany !== idperusahaan) {
+          return res.status(403).send("Hanya Admin perusahaan terkait yang dapat mengunduh laporan.");
+        }
+        return next();
+      });
+    }
+
+    return res.status(401).send("Unauthorized: Token download diperlukan atau telah kadaluarsa.");
+  } catch (err) {
+    return res.status(401).send("Link download tidak valid atau telah kadaluarsa (maks. 24 jam).");
+  }
+};
+
+// Middleware: Pastikan requester adalah Admin dari idperusahaan terkait
+const requireArsipAdmin = (req, res, next) => {
+  const idperusahaan = req.query.idperusahaan || req.user?.idCompany;
+  if (!req.user || req.user.role !== "admin") {
+    return res.status(403).json({ message: "Akses ditolak. Hanya Admin yang berhak mengakses arsip." });
+  }
+  if (idperusahaan && req.user.idCompany !== idperusahaan) {
+    return res.status(403).json({ message: "Akses ditolak. Anda bukan anggota perusahaan ini." });
+  }
+  return next();
+};
 
 // ---------------------------------------------------------
 // HELPER FUNCTIONS
@@ -67,16 +112,10 @@ const msToTimeStr = (duration) => {
 // ---------------------------------------------------------
 // 1. GET /Kinerja -> Total Jam Kerja Karyawan Per Bulan
 // ---------------------------------------------------------
-router.get("/Kinerja", async (req, res) => {
+router.get("/Kinerja", verifyToken, requireArsipAdmin, async (req, res) => {
   try {
-    const authHeader = req.headers.authorization || "";
-    const { idperusahaan, month } = req.query;
-
-    // 1. Auth Check
-    if (!authHeader.startsWith("Bearer ")) {
-      // Di sini kita return 401/203 sesuai kebutuhan, saya samakan dengan logic sebelumnya
-      return res.status(203).send("Unauthorized");
-    }
+    const idperusahaan = req.query.idperusahaan || req.user.idCompany;
+    const { month } = req.query;
 
     // 2. Validation
     if (!idperusahaan || !month) {
@@ -85,13 +124,15 @@ router.get("/Kinerja", async (req, res) => {
       });
     }
 
-    // 3. Parse Date Range (Start of Month - End of Month)
+    // 3. Parse Date Range (Timezone-safe Asia/Jakarta)
     const [year, monthStr] = month.split("-");
-    const y = parseInt(year);
-    const m = parseInt(monthStr) - 1; // Javascript Month is 0-indexed (0 = Jan, 8 = Sept)
+    const y = parseInt(year, 10);
+    const m = parseInt(monthStr, 10);
+    const pad2 = (n) => String(n).padStart(2, "0");
+    const lastDay = new Date(y, m, 0).getDate();
 
-    const startDate = new Date(y, m, 1); // Tanggal 1 bulan tersebut
-    const endDate = new Date(y, m + 1, 0, 23, 59, 59); // Tanggal terakhir bulan tersebut
+    const startDate = new Date(`${y}-${pad2(m)}-01T00:00:00+07:00`);
+    const endDate = new Date(`${y}-${pad2(m)}-${pad2(lastDay)}T23:59:59.999+07:00`);
 
     // 4. Fetch Data Absensi
     const snapshot = await db
@@ -162,15 +203,9 @@ router.get("/Kinerja", async (req, res) => {
 // ---------------------------------------------------------
 // 2. GET /statlaporan -> Kirim Email Laporan Perizinan (+ Tombol Download)
 // ---------------------------------------------------------
-router.get("/statlaporan", async (req, res) => {
+router.get("/statlaporan", verifyToken, requireArsipAdmin, async (req, res) => {
   try {
-    const authHeader = req.headers.authorization || "";
-    // Ambil parameter raw dari query untuk dipassing ke link download
     const { idperusahaan, tglstart, tglend, emailrep } = req.query;
-
-    if (!authHeader.startsWith("Bearer ")) {
-      return res.status(203).send("Only accesisble by admin");
-    }
 
     if (!idperusahaan || !tglstart || !tglend || !emailrep) {
       return res.status(400).json({ message: "Missing required parameters" });
@@ -187,8 +222,9 @@ router.get("/statlaporan", async (req, res) => {
       namaPerusahaanDisplay = companySnap.data().namaPerusahaan;
     }
 
-    // Kirim Email dengan Link Export (via EmailHelper)
-    const exportLink = `${BASE_URL}/export/laporan?idperusahaan=${idperusahaan}&tglstart=${tglstart}&tglend=${tglend}`;
+    // Kirim Email dengan Link Export bertanda tangan (berlaku 24 jam)
+    const dlToken = signExportToken({ idperusahaan, type: "laporan" }, "24h");
+    const exportLink = `${BASE_URL}/export/laporan?idperusahaan=${idperusahaan}&tglstart=${tglstart}&tglend=${tglend}&token=${encodeURIComponent(dlToken)}`;
 
     await EmailTemplates.send([emailrep], "report", {
       companyName: namaPerusahaanDisplay,
@@ -208,14 +244,9 @@ router.get("/statlaporan", async (req, res) => {
 // ---------------------------------------------------------
 // 3. GET /statkehadiran -> Kirim Email Kehadiran (+ Tombol Download)
 // ---------------------------------------------------------
-router.get("/statkehadiran", async (req, res) => {
+router.get("/statkehadiran", verifyToken, requireArsipAdmin, async (req, res) => {
   try {
-    const authHeader = req.headers.authorization || "";
     const { idperusahaan, tglstart, tglend, emailrep } = req.query;
-
-    if (!authHeader.startsWith("Bearer ")) {
-      return res.status(203).send("Only accesisble by admin");
-    }
 
     if (!idperusahaan || !tglstart || !tglend || !emailrep) {
       return res.status(400).json({ message: "Missing required parameters" });
@@ -230,8 +261,9 @@ router.get("/statkehadiran", async (req, res) => {
       namaPerusahaanDisplay = companyDoc.data().namaPerusahaan;
     }
 
-    // Kirim Email dengan Link Export (via EmailHelper)
-    const exportLink = `${BASE_URL}/export/kehadiran?idperusahaan=${idperusahaan}&tglstart=${tglstart}&tglend=${tglend}`;
+    // Kirim Email dengan Link Export bertanda tangan (berlaku 24 jam)
+    const dlToken = signExportToken({ idperusahaan, type: "kehadiran" }, "24h");
+    const exportLink = `${BASE_URL}/export/kehadiran?idperusahaan=${idperusahaan}&tglstart=${tglstart}&tglend=${tglend}&token=${encodeURIComponent(dlToken)}`;
 
     await EmailTemplates.send([emailrep], "report", {
       companyName: namaPerusahaanDisplay,
@@ -251,7 +283,7 @@ router.get("/statkehadiran", async (req, res) => {
 // ---------------------------------------------------------
 // 4. GET /export/laporan - DOWNLOAD Excel Perizinan (Stream)
 // ---------------------------------------------------------
-router.get("/export/laporan", async (req, res) => {
+router.get("/export/laporan", verifyExportAccess("laporan"), async (req, res) => {
   try {
     const { idperusahaan, tglstart, tglend } = req.query;
     if (!idperusahaan || !tglstart || !tglend) {
@@ -431,7 +463,7 @@ router.get("/export/laporan", async (req, res) => {
 // ---------------------------------------------------------
 // 5. GET /export/kehadiran - DOWNLOAD Excel Kehadiran (Stream)
 // ---------------------------------------------------------
-router.get("/export/kehadiran", async (req, res) => {
+router.get("/export/kehadiran", verifyExportAccess("kehadiran"), async (req, res) => {
   try {
     const { idperusahaan, tglstart, tglend } = req.query;
     if (!idperusahaan || !tglstart || !tglend)
@@ -714,15 +746,9 @@ router.get("/export/kehadiran", async (req, res) => {
 // ---------------------------------------------------------
 // 6. GET /statreimburse -> Kirim Email Laporan Reimburse (+ Tombol Download)
 // ---------------------------------------------------------
-router.get("/statreimburse", async (req, res) => {
+router.get("/statreimburse", verifyToken, requireArsipAdmin, async (req, res) => {
   try {
-    const authHeader = req.headers.authorization || "";
     const { idperusahaan, tglstart, tglend, emailrep } = req.query;
-
-    // 1. Auth Check (Menyesuaikan style arsip.js)
-    if (!authHeader.startsWith("Bearer ")) {
-      return res.status(203).send("Unauthorized");
-    }
 
     // 2. Validation
     if (!idperusahaan || !tglstart || !tglend || !emailrep) {
@@ -753,8 +779,9 @@ router.get("/statreimburse", async (req, res) => {
       .orderBy("date", "desc")
       .get();
 
-    // Kirim Email dengan Link Export (via EmailHelper)
-    const exportLink = `${BASE_URL}/export/reimburse?idperusahaan=${idperusahaan}&tglstart=${tglstart}&tglend=${tglend}`;
+    // Kirim Email dengan Link Export bertanda tangan (berlaku 24 jam)
+    const dlToken = signExportToken({ idperusahaan, type: "reimburse" }, "24h");
+    const exportLink = `${BASE_URL}/export/reimburse?idperusahaan=${idperusahaan}&tglstart=${tglstart}&tglend=${tglend}&token=${encodeURIComponent(dlToken)}`;
 
     await EmailTemplates.send([emailrep], "report", {
       companyName: namaPerusahaanDisplay,
@@ -774,7 +801,7 @@ router.get("/statreimburse", async (req, res) => {
 // ---------------------------------------------------------
 // 7. GET /export/reimburse - DOWNLOAD Excel Reimburse (Stream)
 // ---------------------------------------------------------
-router.get("/export/reimburse", async (req, res) => {
+router.get("/export/reimburse", verifyExportAccess("reimburse"), async (req, res) => {
   try {
     const { idperusahaan, tglstart, tglend } = req.query;
     if (!idperusahaan || !tglstart || !tglend) {
@@ -950,15 +977,9 @@ router.get("/export/reimburse", async (req, res) => {
 // ---------------------------------------------------------
 // 8. GET /stattugas -> Kirim Email Laporan Tugas (+ Tombol Download)
 // ---------------------------------------------------------
-router.get("/stattugas", async (req, res) => {
+router.get("/stattugas", verifyToken, requireArsipAdmin, async (req, res) => {
   try {
-    const authHeader = req.headers.authorization || "";
     const { idperusahaan, tglstart, tglend, emailrep } = req.query;
-
-    // 1. Auth Check
-    if (!authHeader.startsWith("Bearer ")) {
-      return res.status(203).send("Unauthorized");
-    }
 
     // 2. Validation
     if (!idperusahaan || !tglstart || !tglend || !emailrep) {
@@ -987,8 +1008,9 @@ router.get("/stattugas", async (req, res) => {
       .orderBy("createdAt", "desc")
       .get();
 
-    // Kirim Email dengan Link Export (via EmailHelper)
-    const exportLink = `${BASE_URL}/export/tugas?idperusahaan=${idperusahaan}&tglstart=${tglstart}&tglend=${tglend}`;
+    // Kirim Email dengan Link Export bertanda tangan (berlaku 24 jam)
+    const dlToken = signExportToken({ idperusahaan, type: "tugas" }, "24h");
+    const exportLink = `${BASE_URL}/export/tugas?idperusahaan=${idperusahaan}&tglstart=${tglstart}&tglend=${tglend}&token=${encodeURIComponent(dlToken)}`;
 
     await EmailTemplates.send([emailrep], "report", {
       companyName: namaPerusahaanDisplay,
@@ -1008,7 +1030,7 @@ router.get("/stattugas", async (req, res) => {
 // ---------------------------------------------------------
 // 9. GET /export/tugas - DOWNLOAD Excel Tugas (Stream)
 // ---------------------------------------------------------
-router.get("/export/tugas", async (req, res) => {
+router.get("/export/tugas", verifyExportAccess("tugas"), async (req, res) => {
   try {
     const { idperusahaan, tglstart, tglend } = req.query;
     if (!idperusahaan || !tglstart || !tglend) {

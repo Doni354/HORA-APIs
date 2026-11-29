@@ -7,6 +7,7 @@ const { r2 } = require("../config/r2");
 const BUCKET_NAME = "vorce";
 const { verifyToken } = require("../middleware/token");
 const { logCompanyActivity } = require("../helper/logCompanyActivity");
+const performanceService = require("../helper/performanceService");
 // FIX: Import Timestamp dan FieldValue langsung dari module-nya
 const { Timestamp, FieldValue } = require("firebase-admin/firestore");
 
@@ -171,6 +172,11 @@ router.get("/list", verifyToken, async (req, res) => {
       .collection("companies")
       .doc(user.idCompany)
       .collection("leaves");
+
+    // Phase 0 Hardening: Filter by Role (Staff hanya melihat izin miliknya sendiri)
+    if (user.role !== "admin") {
+      query = query.where("userId", "==", user.email);
+    }
 
     const snapshot = await query.orderBy("createdAt", "desc").get();
 
@@ -356,6 +362,19 @@ router.put("/:leaveId", verifyToken, async (req, res) => {
 
     // 2. Eksekusi Update ke Firestore
     await leaveRef.update(updatePayload);
+
+    // 2b. Update Pre-Aggregated Attendance Stats (Leave Approved/Rolled-back)
+    if (body.status && body.status !== currentData.status) {
+      await performanceService.recordLeaveStatusChange({
+        companyId: user.idCompany,
+        employeeEmail: currentData.userId,
+        employeeName: currentData.userName,
+        startDate: currentData.startDate,
+        endDate: currentData.endDate,
+        oldStatus: currentData.status,
+        newStatus: body.status,
+      });
+    }
 
     // 3. Log Aktivitas
     await logCompanyActivity(user.idCompany, {

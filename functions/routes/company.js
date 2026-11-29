@@ -1266,7 +1266,23 @@ router.delete("/delete-company", verifyToken, async (req, res) => {
     // ==============================================================
     // STEP 3: HAPUS SEMUA SUB-COLLECTIONS PERUSAHAAN
     // ==============================================================
-    const subCollections = ["files", "logs", "leaves", "tasks"];
+    const subCollections = [
+      "files",
+      "logs",
+      "leaves",
+      "tasks",
+      "absensi",
+      "overtimes",
+      "employees",
+      "schedules",
+      "shifts",
+      "faceid",
+      "reimbursements",
+      "projects",
+      "point_ledger",
+      "performance_monthly",
+      "project_performance",
+    ];
 
     for (const subCol of subCollections) {
       try {
@@ -1386,6 +1402,7 @@ const handleGetEmployeeDetail = async (req, res) => {
     const result = await employeeService.getEmployeeDetail({
       companyId,
       email: targetEmail,
+      requester: req.user,
     });
 
     if (!result) {

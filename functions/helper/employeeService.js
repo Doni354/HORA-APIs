@@ -169,7 +169,15 @@ const getCompanyEmployees = async ({
   // Normalisasi seluruh employee
   let list = employeeDocs.map((e) => {
     const uData = userMap.get(e.id) || {};
-    return normalizeEmployee(e.data, uData, e.id);
+    const item = normalizeEmployee(e.data, uData, e.id);
+    if (
+      requester &&
+      requester.role !== "admin" &&
+      String(requester.email || "").toLowerCase() !== String(e.id || "").toLowerCase()
+    ) {
+      delete item.gaji;
+    }
+    return item;
   });
 
   // Filter Status jika diberikan
@@ -217,7 +225,7 @@ const getCompanyEmployees = async ({
 /**
  * 2. GET EMPLOYEE DETAIL WITH ACTIVITY SUMMARY
  */
-const getEmployeeDetail = async ({ companyId, email }) => {
+const getEmployeeDetail = async ({ companyId, email, requester = null }) => {
   if (!companyId || !email) throw new Error("companyId dan email wajib diisi.");
 
   const empDocRef = db.collection("companies").doc(companyId).collection("employees").doc(email);
@@ -252,24 +260,42 @@ const getEmployeeDetail = async ({ companyId, email }) => {
 
   const normalized = normalizeEmployee(empData, userData, email);
 
+  // Phase 0 Hardening: Sembunyikan field finansial `gaji` jika requester bukan Admin & bukan pemilik profil
+  if (
+    requester &&
+    requester.role !== "admin" &&
+    String(requester.email || "").toLowerCase() !== String(email || "").toLowerCase()
+  ) {
+    delete normalized.gaji;
+  }
+
   // Ambil activity summary secara paralel dan aman (Promise.allSettled)
   const targetUid = userData.uid || email;
   const now = new Date();
   const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+  const idCandidates = [...new Set([email, targetUid].filter(Boolean))];
 
   const [
     absensiResult,
+    absensiMonthResult,
     leavesResult,
     reimbursementsResult,
     tasksResult,
   ] = await Promise.allSettled([
-    // A. 5 Absensi terakhir
+    // A1. 5 Absensi terakhir
     db.collection("companies").doc(companyId).collection("absensi")
-      .where("idKaryawan", "in", [email, targetUid])
+      .where("idKaryawan", "in", idCandidates)
       .orderBy("tanggal", "desc")
       .limit(5)
       .get()
       .catch(() => ({ empty: true, docs: [] })),
+
+    // A2. Total absensi bulan ini (Fix bug Phase 0: sebelumnya terpotong limit(5)!)
+    db.collection("companies").doc(companyId).collection("absensi")
+      .where("idKaryawan", "in", idCandidates)
+      .where("tanggal", ">=", startOfMonth)
+      .get()
+      .catch(() => ({ empty: true, docs: [], size: 0 })),
 
     // B. 3 Cuti/Izin terakhir
     db.collection("companies").doc(companyId).collection("leaves")
@@ -298,11 +324,19 @@ const getEmployeeDetail = async ({ companyId, email }) => {
   // Format Absensi
   const recentAttendance = [];
   let attendanceThisMonthCount = 0;
+  if (absensiMonthResult.status === "fulfilled" && absensiMonthResult.value) {
+    attendanceThisMonthCount =
+      typeof absensiMonthResult.value.size === "number"
+        ? absensiMonthResult.value.size
+        : (absensiMonthResult.value.docs || []).length;
+  }
   if (absensiResult.status === "fulfilled" && absensiResult.value?.docs) {
     absensiResult.value.docs.forEach((d) => {
       const item = d.data();
       const tgl = item.tanggal?.toDate ? item.tanggal.toDate() : new Date(item.tanggal);
-      if (tgl >= startOfMonth) attendanceThisMonthCount++;
+      if (attendanceThisMonthCount === 0 && tgl >= startOfMonth) {
+        attendanceThisMonthCount++;
+      }
       recentAttendance.push({
         id: d.id,
         tanggal: tgl ? tgl.toISOString() : null,
@@ -311,6 +345,9 @@ const getEmployeeDetail = async ({ companyId, email }) => {
         shift: item.shift || "-",
         durasi: item.durasi || null,
         telat: item.telat || false,
+        status: item.status || null,
+        hasOvertime: Boolean(item.hasOvertime),
+        overtimeRecognizedMinutes: item.overtimeRecognizedMinutes ?? null,
       });
     });
   }

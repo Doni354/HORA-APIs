@@ -4,6 +4,10 @@ const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { db } = require("../config/firebase");
 const { DeleteObjectCommand } = require("@aws-sdk/client-s3");
 const { r2 } = require("../config/r2");
+const { logCompanyActivity } = require("../helper/logCompanyActivity");
+const performanceService = require("../helper/performanceService");
+const { sendNotifications } = require("../helper/notificationService");
+const { normalizeEmail } = require("../helper/authHelper");
 const BUCKET_NAME = "vorce";
 
 /**
@@ -241,26 +245,65 @@ const scheduledAttendanceAutoCheckout = onSchedule(
         for (const doc of expiredAbsensiSnap.docs) {
           const docRef = doc.ref;
           try {
-            await db.runTransaction(async (transaction) => {
+            const closedInfo = await db.runTransaction(async (transaction) => {
               const snap = await transaction.get(docRef);
-              if (!snap.exists) return;
+              if (!snap.exists) return null;
               const data = snap.data();
-              if (data.status !== "checked-in") return; // double check race condition
+              if (data.status !== "checked-in") return null; // double check race condition
 
               const checkInDate = data.waktuCheckIn ? data.waktuCheckIn.toDate() : now.toDate();
-              const cutoffDate = data.autoCheckoutCutoff ? data.autoCheckoutCutoff.toDate() : now.toDate();
+              const cutoffTs = data.autoCheckoutCutoff || now;
+              const cutoffDate = cutoffTs.toDate();
               const durationMs = Math.max(0, cutoffDate - checkInDate);
               const durationHours = (durationMs / (1000 * 60 * 60)).toFixed(2);
+              const durationMinutes = Math.round(durationMs / 60000);
 
               transaction.update(docRef, {
                 status: "ForgotCheckout",
                 checkoutMethod: "Automatic",
-                waktuCheckOut: data.autoCheckoutCutoff || now,
+                waktuCheckOut: cutoffTs,
                 systemClosedAt: now,
                 durasi: durationHours,
                 updatedAt: now,
               });
+
+              return {
+                companyId: data.idPerusahaan || docRef.parent.parent?.id,
+                employeeEmail: normalizeEmail(data.employeeEmail || data.idKaryawan),
+                namaKaryawan: data.namaKaryawan || "Karyawan",
+                checkInTimestamp: data.waktuCheckIn || now,
+                durationMinutes,
+                zone: data.zone || "Asia/Jakarta",
+              };
             });
+
+            if (closedInfo && closedInfo.companyId) {
+              await performanceService.recordAttendanceCheckOut({
+                companyId: closedInfo.companyId,
+                employeeEmail: closedInfo.employeeEmail,
+                employeeName: closedInfo.namaKaryawan,
+                checkInTimestamp: closedInfo.checkInTimestamp,
+                durationMinutes: closedInfo.durationMinutes,
+                isForgotCheckout: true,
+                zone: closedInfo.zone,
+              });
+
+              await logCompanyActivity(closedInfo.companyId, {
+                actorEmail: "system",
+                actorName: "Sistem Otomatis",
+                target: doc.id,
+                action: "AUTO_CHECKOUT_ATTENDANCE",
+                description: `Sistem otomatis menutup absensi ${closedInfo.namaKaryawan} (ForgotCheckout — 6 jam pasca shift).`,
+              });
+
+              await sendNotifications({
+                recipientEmails: [closedInfo.employeeEmail],
+                title: "Absensi Ditutup Otomatis",
+                body: "Sesi absensi reguler Anda ditutup otomatis oleh sistem (ForgotCheckout) karena melewati batas 6 jam pasca shift.",
+                type: "auto_checkout_attendance",
+                data: { companyId: closedInfo.companyId, attendanceId: doc.id },
+              });
+            }
             console.log(`[AutoCheckout] ✅ Closed regular attendance: ${doc.id}`);
           } catch (err) {
             console.error(`[AutoCheckout] ❌ Error closing attendance ${doc.id}:`, err.message);
@@ -286,31 +329,34 @@ const scheduledAttendanceAutoCheckout = onSchedule(
         for (const doc of expiredOvertimesSnap.docs) {
           const docRef = doc.ref;
           try {
-            await db.runTransaction(async (transaction) => {
+            const closedOt = await db.runTransaction(async (transaction) => {
               const snap = await transaction.get(docRef);
-              if (!snap.exists) return;
+              if (!snap.exists) return null;
               const data = snap.data();
-              if (data.status !== "InProgress") return;
+              if (data.status !== "InProgress") return null;
 
               const startMs = data.startAt ? data.startAt.toMillis() : now.toMillis();
-              const nowMs = now.toMillis();
-              const actualDurationMinutes = Math.max(0, Math.round((nowMs - startMs) / 60000));
+              const endTs = data.autoCheckoutCutoff || now;
+              const endMs = endTs.toMillis();
+              // Konsisten dengan endAt (cutoff 360 menit)
+              const actualDurationMinutes = Math.max(0, Math.round((endMs - startMs) / 60000));
               const recognizedDurationMinutes = Math.min(actualDurationMinutes, 180);
 
               transaction.update(docRef, {
                 status: "ForgotCheckout",
                 endMethod: "Automatic",
-                endAt: data.autoCheckoutCutoff || now,
+                endAt: endTs,
                 systemClosedAt: now,
                 actualDurationMinutes,
                 recognizedDurationMinutes,
                 updatedAt: now,
               });
 
-              if (data.attendanceId && data.companyId) {
+              const companyId = data.companyId || docRef.parent.parent?.id;
+              if (data.attendanceId && companyId) {
                 const attRef = db
                   .collection("companies")
-                  .doc(data.companyId)
+                  .doc(companyId)
                   .collection("absensi")
                   .doc(data.attendanceId);
                 transaction.update(attRef, {
@@ -319,7 +365,46 @@ const scheduledAttendanceAutoCheckout = onSchedule(
                   updatedAt: now,
                 });
               }
+
+              return {
+                companyId,
+                employeeEmail: normalizeEmail(data.employeeEmail || data.idKaryawan),
+                namaKaryawan: data.namaKaryawan || "Karyawan",
+                startTimestamp: data.startAt || now,
+                actualDurationMinutes,
+                recognizedDurationMinutes,
+                zone: data.zone || "Asia/Jakarta",
+              };
             });
+
+            if (closedOt && closedOt.companyId) {
+              await performanceService.recordOvertimeCompletion({
+                companyId: closedOt.companyId,
+                employeeEmail: closedOt.employeeEmail,
+                employeeName: closedOt.namaKaryawan,
+                startTimestamp: closedOt.startTimestamp,
+                actualDurationMinutes: closedOt.actualDurationMinutes,
+                recognizedDurationMinutes: closedOt.recognizedDurationMinutes,
+                isForgotCheckout: true,
+                zone: closedOt.zone,
+              });
+
+              await logCompanyActivity(closedOt.companyId, {
+                actorEmail: "system",
+                actorName: "Sistem Otomatis",
+                target: doc.id,
+                action: "AUTO_CHECKOUT_OVERTIME",
+                description: `Sistem otomatis menutup lembur ${closedOt.namaKaryawan} (ForgotCheckout — diakui ${closedOt.recognizedDurationMinutes} menit).`,
+              });
+
+              await sendNotifications({
+                recipientEmails: [closedOt.employeeEmail],
+                title: "Sesi Lembur Ditutup Otomatis",
+                body: `Sesi lembur Anda ditutup otomatis oleh sistem (ForgotCheckout). Durasi diakui: ${closedOt.recognizedDurationMinutes} menit.`,
+                type: "auto_checkout_overtime",
+                data: { companyId: closedOt.companyId, overtimeId: doc.id },
+              });
+            }
             console.log(`[AutoCheckout] ✅ Closed overtime: ${doc.id}`);
           } catch (err) {
             console.error(`[AutoCheckout] ❌ Error closing overtime ${doc.id}:`, err.message);
