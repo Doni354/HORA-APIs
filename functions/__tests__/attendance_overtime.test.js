@@ -25,6 +25,7 @@ jest.mock("../middleware/token", () => ({
 const {
   calculateEarlyArrival,
   calculateLateness,
+  calculateActivityPoint,
   resolveShiftBoundaries,
 } = require("../helper/shiftScheduleService");
 
@@ -130,6 +131,48 @@ describe("ShiftScheduleService Helper — Early Arrival & Boundaries", () => {
       expect(Math.min(300, 180)).toBe(180);
       expect(Math.min(360, 180)).toBe(180);
       expect(Math.min(500, 180)).toBe(180);
+    });
+  });
+
+  describe("calculateActivityPoint (Poin Keaktifan Kehadiran)", () => {
+    test("hadir lebih awal 15 menit -> +15 poin", () => {
+      expect(calculateActivityPoint({ isEarly: true, earlyMinutes: 15 })).toEqual({
+        activityPoint: 15,
+        earlyBonusPoints: 15,
+        latePenaltyPoints: 0,
+      });
+    });
+
+    test("hadir lebih awal tepat 30 menit -> +30 poin", () => {
+      expect(calculateActivityPoint({ isEarly: true, earlyMinutes: 30 })).toEqual({
+        activityPoint: 30,
+        earlyBonusPoints: 30,
+        latePenaltyPoints: 0,
+      });
+    });
+
+    test("hadir lebih awal > 30 menit (mis. 45 menit) -> di-cap maksimal +30 poin", () => {
+      expect(calculateActivityPoint({ isEarly: true, earlyMinutes: 45 })).toEqual({
+        activityPoint: 30,
+        earlyBonusPoints: 30,
+        latePenaltyPoints: 0,
+      });
+    });
+
+    test("hadir tepat waktu / dalam toleransi -> 0 poin", () => {
+      expect(calculateActivityPoint({ isEarly: false, earlyMinutes: 0, isLate: false, lateMinutes: 0 })).toEqual({
+        activityPoint: 0,
+        earlyBonusPoints: 0,
+        latePenaltyPoints: 0,
+      });
+    });
+
+    test("terlambat 1 jam (60 menit) -> -60 poin (tanpa batas bawah)", () => {
+      expect(calculateActivityPoint({ isLate: true, lateMinutes: 60 })).toEqual({
+        activityPoint: -60,
+        earlyBonusPoints: 0,
+        latePenaltyPoints: -60,
+      });
     });
   });
 });

@@ -7,6 +7,7 @@ const {
   resolveUserShift,
   calculateLateness,
   calculateEarlyArrival,
+  calculateActivityPoint,
   resolveShiftBoundaries,
   getLocalDayBoundaries,
   ShiftScheduleError,
@@ -168,6 +169,7 @@ router.get("/HomeA", verifyToken, async (req, res) => {
         isEarly: Boolean(data.isEarly),
         earlyArrivalMinutes: data.earlyArrivalMinutes || 0,
         kedatanganAwal: data.kedatanganAwal || null,
+        activityPoint: data.activityPoint ?? 0,
         Foto: data.fotoCheckIn || null,
         IDPerusahaan: data.idPerusahaan,
         NamaPerusahaan: data.namaPerusahaan,
@@ -276,6 +278,7 @@ router.get("/indie", verifyToken, async (req, res) => {
         isEarly: Boolean(data.isEarly),
         earlyArrivalMinutes: data.earlyArrivalMinutes || 0,
         kedatanganAwal: data.kedatanganAwal || null,
+        activityPoint: data.activityPoint ?? 0,
         id: doc.id,
         foto: null,
         fotoKaryawan: data.fotoCheckIn || null,
@@ -397,9 +400,15 @@ router.post("/", optionalCheckInAuth, async (req, res) => {
       });
     }
 
-    // 5. Hitung keterlambatan, kedatangan awal, batas waktu shift, & canonical email
+    // 5. Hitung keterlambatan, kedatangan awal, poin keaktifan, batas waktu shift, & canonical email
     const { isLate, lateMinutes } = calculateLateness(shift, now, zone);
     const { isEarly, earlyMinutes } = calculateEarlyArrival(shift, now, zone);
+    const { activityPoint, earlyBonusPoints, latePenaltyPoints } = calculateActivityPoint({
+      isEarly,
+      earlyMinutes,
+      isLate,
+      lateMinutes,
+    });
     const { startDateUtc, endDateUtc } = resolveShiftBoundaries(shift, now, zone);
     const scheduledShiftStart = Timestamp.fromDate(startDateUtc);
     const scheduledShiftEnd = Timestamp.fromDate(endDateUtc);
@@ -429,6 +438,7 @@ router.post("/", optionalCheckInAuth, async (req, res) => {
       earlyArrivalMinutes: isEarly ? earlyMinutes : 0,
       kedatanganAwal: isEarly ? `${earlyMinutes} menit` : null,
       telat: isLate ? `${lateMinutes} menit` : null,
+      activityPoint,
       tanggal: nowTs,
       waktuCheckIn: nowTs,
       waktuCheckOut: null,
@@ -456,7 +466,7 @@ router.post("/", optionalCheckInAuth, async (req, res) => {
       .collection("absensi")
       .add(absensiData);
 
-    // 7. Update Pre-Aggregated Attendance Statistics (Statistics ONLY, zero Point)
+    // 7. Update Pre-Aggregated Attendance Statistics + Poin Keaktifan (terpisah dari Task Point)
     await performanceService.recordAttendanceCheckIn({
       companyId: IDPerusahaan,
       employeeEmail,
@@ -466,6 +476,9 @@ router.post("/", optionalCheckInAuth, async (req, res) => {
       lateMinutes,
       isEarly,
       earlyMinutes,
+      activityPoint,
+      earlyBonusPoints,
+      latePenaltyPoints,
       zone,
     });
 
@@ -481,7 +494,7 @@ router.post("/", optionalCheckInAuth, async (req, res) => {
           : isLate
           ? `terlambat ${lateMinutes} menit`
           : "tepat waktu"
-      }`,
+      } (Poin keaktifan: ${activityPoint >= 0 ? `+${activityPoint}` : activityPoint})`,
     });
 
     return res.status(200).json({
@@ -495,6 +508,7 @@ router.post("/", optionalCheckInAuth, async (req, res) => {
       earlyMinutes: isEarly ? earlyMinutes : 0,
       isLate,
       lateMinutes: isLate ? lateMinutes : 0,
+      activityPoint,
     });
   } catch (err) {
     if (err instanceof ShiftScheduleError) {

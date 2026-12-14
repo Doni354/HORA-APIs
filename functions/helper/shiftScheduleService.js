@@ -298,10 +298,51 @@ function resolveShiftBoundaries(shift, targetDate, zone = "Asia/Jakarta") {
   }
 }
 
+// =============================================================
+// calculateActivityPoint
+// Hitung Poin Keaktifan dari kehadiran (terpisah dari Task Point):
+//   - Hadir lebih awal: +1 poin/menit, di-cap maksimal +30 poin per shift
+//   - Terlambat (melewati lateTolerance): -1 poin/menit (tanpa batas bawah, boleh negatif)
+//   - Tepat waktu / dalam toleransi: 0 poin
+// =============================================================
+const MAX_EARLY_ACTIVITY_POINTS = 30;
+
+function calculateActivityPoint({
+  isEarly = false,
+  earlyMinutes = 0,
+  isLate = false,
+  lateMinutes = 0,
+  maxEarlyPoints = MAX_EARLY_ACTIVITY_POINTS,
+}) {
+  if (isEarly && Number(earlyMinutes) > 0) {
+    const bonus = Math.min(Math.floor(Number(earlyMinutes)), maxEarlyPoints);
+    return {
+      activityPoint: bonus,
+      earlyBonusPoints: bonus,
+      latePenaltyPoints: 0,
+    };
+  }
+  if (isLate && Number(lateMinutes) > 0) {
+    const penalty = -Math.floor(Number(lateMinutes));
+    return {
+      activityPoint: penalty,
+      earlyBonusPoints: 0,
+      latePenaltyPoints: penalty,
+    };
+  }
+  return {
+    activityPoint: 0,
+    earlyBonusPoints: 0,
+    latePenaltyPoints: 0,
+  };
+}
+
 module.exports = {
   resolveUserShift,
   calculateLateness,
   calculateEarlyArrival,
+  calculateActivityPoint,
+  MAX_EARLY_ACTIVITY_POINTS,
   resolveShiftBoundaries,
   getLocalDayBoundaries,
   zonedTimeToUtc,

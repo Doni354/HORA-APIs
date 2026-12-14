@@ -141,7 +141,8 @@ const applyTaskApprovalToPerformance = (
 
 /**
  * Record Attendance Check-In into `performance_monthly.attendanceStats`.
- * STRICT V3 RULE: Statistics ONLY — NEVER modifies `taskPerformance` or Point.
+ * Termasuk Poin Keaktifan Kehadiran (`activityPoints`, `earlyBonusPoints`, `latePenaltyPoints`).
+ * STRICT V3 RULE: Terpisah di `attendanceStats` — NEVER modifies `taskPerformance.totalPoint`.
  */
 const recordAttendanceCheckIn = async ({
   companyId,
@@ -152,6 +153,9 @@ const recordAttendanceCheckIn = async ({
   lateMinutes = 0,
   isEarly = false,
   earlyMinutes = 0,
+  activityPoint = 0,
+  earlyBonusPoints = 0,
+  latePenaltyPoints = 0,
   zone = "Asia/Jakarta",
 }) => {
   try {
@@ -179,6 +183,9 @@ const recordAttendanceCheckIn = async ({
           totalLateMinutes: FieldValue.increment(isLate ? Number(lateMinutes) || 0 : 0),
           earlyArrivalCount: FieldValue.increment(isEarly ? 1 : 0),
           totalEarlyMinutes: FieldValue.increment(isEarly ? Number(earlyMinutes) || 0 : 0),
+          activityPoints: FieldValue.increment(Number(activityPoint) || 0),
+          earlyBonusPoints: FieldValue.increment(Number(earlyBonusPoints) || 0),
+          latePenaltyPoints: FieldValue.increment(Number(latePenaltyPoints) || 0),
         },
         updatedAt: Timestamp.now(),
       },

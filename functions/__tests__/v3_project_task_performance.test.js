@@ -581,9 +581,26 @@ describe("Vorce V3 — Project, PIC, Task V3, Point Ledger & Performance", () =>
       employeeName: BUDI.nama,
       timestamp: MockTimestamp.fromDate(new Date("2026-12-01T01:00:00Z")),
       isLate: true,
-      lateMinutes: 15,
+      lateMinutes: 60,
       isEarly: false,
       earlyMinutes: 0,
+      activityPoint: -60,
+      earlyBonusPoints: 0,
+      latePenaltyPoints: -60,
+    });
+
+    await performanceService.recordAttendanceCheckIn({
+      companyId: COMPANY_ID,
+      employeeEmail: BUDI.email,
+      employeeName: BUDI.nama,
+      timestamp: MockTimestamp.fromDate(new Date("2026-12-02T00:15:00Z")),
+      isLate: false,
+      lateMinutes: 0,
+      isEarly: true,
+      earlyMinutes: 45,
+      activityPoint: 30, // capped at +30
+      earlyBonusPoints: 30,
+      latePenaltyPoints: 0,
     });
 
     await performanceService.recordOvertimeCompletion({
@@ -599,13 +616,17 @@ describe("Vorce V3 — Project, PIC, Task V3, Point Ledger & Performance", () =>
     const summary = store.get(
       `companies/${COMPANY_ID}/performance_monthly/2026-12_${sanitizeEmailKey(BUDI.email)}`
     );
-    expect(summary.attendanceStats.totalPresent).toBe(1);
+    expect(summary.attendanceStats.totalPresent).toBe(2);
     expect(summary.attendanceStats.lateCount).toBe(1);
-    expect(summary.attendanceStats.totalLateMinutes).toBe(15);
+    expect(summary.attendanceStats.totalLateMinutes).toBe(60);
+    expect(summary.attendanceStats.earlyArrivalCount).toBe(1);
+    expect(summary.attendanceStats.activityPoints).toBe(-30); // -60 + 30 = -30
+    expect(summary.attendanceStats.earlyBonusPoints).toBe(30);
+    expect(summary.attendanceStats.latePenaltyPoints).toBe(-60);
     expect(summary.overtimeStats.totalSessions).toBe(1);
     expect(summary.overtimeStats.totalActualMinutes).toBe(240);
     expect(summary.overtimeStats.totalRecognizedMinutes).toBe(180);
-    // TIDAK ADA Point dari absensi atau lembur!
+    // TIDAK ADA Point dari absensi atau lembur masuk ke taskPerformance!
     expect(summary.taskPerformance).toBeUndefined();
   });
 
